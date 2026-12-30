@@ -114,6 +114,7 @@ public class RecorderService extends Service {
                     if (samples[i] != 0) allZero = false;
                 }
                 pcm.write(bytes, 0, n * 2);
+                session.audio(samples, n); // live recognition on the phone (local dictation)
                 double rms = Chunker.rms(samples, n);
                 frames++;
                 if (!allZero && !heard) {

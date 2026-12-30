@@ -116,6 +116,19 @@ public class RulesTest {
         KeyLayout.Key m = keyOf(kb, "m");
         check(KeyLayout.keyAt(kb, m.x + m.w * 0.8f, m.y + rowH * 0.9f) == m, "m past the end of the space bar stays m");
 
+        // Bottom row (0.21): no globe key; the space bar is centred, comma and full stop wider and next to it
+        for (boolean cyr : new boolean[]{false, true}) {
+            java.util.List<KeyLayout.Key> bottomRow = KeyLayout.rows(0, cyr).get(3);
+            float total = KeyLayout.units(bottomRow), at = 0, spaceMid = -1;
+            for (KeyLayout.Key k : bottomRow) {
+                check(k.code != KeyLayout.GLOBE, "no globe key");
+                if (k.code == KeyLayout.SPACE) spaceMid = at + k.units / 2;
+                if (",".equals(k.out)) check(k.units >= 1.5f, "wide comma");
+                at += k.units;
+            }
+            check(Math.abs(spaceMid - total / 2) < 0.01f, "space bar centred, cyr " + cyr);
+        }
+
         // Swipe-to-delete: whole words from the cursor back, with their spaces
         check(Spacing.wordsBack("Salut Eugen, ce faci ", 1) == 5, "one word: faci + space");
         check(Spacing.wordsBack("Salut Eugen, ce faci ", 2) == 8, "two words");

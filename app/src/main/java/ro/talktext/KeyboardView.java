@@ -27,7 +27,8 @@ final class KeyboardView extends View {
         void onEnter();
         void onSpace();
         void onCursor(int step);
-        void onGlobe(boolean longPress);
+        /** Hold the space bar, slide, lift: the language picked (an index of setLanguages' labels). */
+        void onLanguage(int index);
         void onShiftChanged();
         /** Swipe left from ⌫: select the last `words` words (0 = none). */
         void onSwipeDelete(int words);
@@ -70,13 +71,19 @@ final class KeyboardView extends View {
     private int swipeWords;
     private String[] popup;
     private int popupSel;
+    private String[] languages;   // shown when the space bar is held: RO, EN, RU, ⌨
+    private int language;
     private final RectF popupRect = new RectF();
 
     private final Runnable longPress = () -> {
         if (pressed == null) return;
-        if (pressed.code == KeyLayout.GLOBE) {
+        if (pressed.code == KeyLayout.SPACE) {
+            if (spaceDragged || languages == null) return; // moving the cursor
             longShown = true;
-            listener.onGlobe(true);
+            popup = languages;
+            popupSel = language;
+            if (vibrate) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            invalidate();
         } else if (pressed.alts != null) {
             longShown = true;
             popup = new String[pressed.alts.length];
@@ -164,6 +171,12 @@ final class KeyboardView extends View {
     void setEnterLabel(String l) { enterLabel = l; invalidate(); }
 
     void setSpaceLabel(String l) { spaceLabel = l; invalidate(); }
+
+    /** The choices offered when the space bar is held, and the one in use. */
+    void setLanguages(String[] labels, int current) {
+        languages = labels;
+        language = current;
+    }
 
     // ---- layout ----
 
@@ -316,9 +329,10 @@ final class KeyboardView extends View {
     }
 
     private void drawPopup(Canvas c) {
-        float cell = Math.max(pressed.w, 36 * dp), h = pressed.h * 1.05f;
+        boolean space = pressed.code == KeyLayout.SPACE;
+        float cell = space ? 62 * dp : Math.max(pressed.w, 36 * dp), h = pressed.h * 1.05f;
         float w = cell * popup.length;
-        float left = Math.max(2 * dp, Math.min(getWidth() - w - 2 * dp, pressed.x + pressed.w / 2 - cell / 2));
+        float left = Math.max(2 * dp, Math.min(getWidth() - w - 2 * dp, (space ? downX - (popupSel + 0.5f) * cell : pressed.x + pressed.w / 2 - cell / 2)));
         float bottom = pressed.y + 4 * dp;
         popupRect.set(left, Math.max(bottom - h, -44 * dp), left + w, bottom);
         fill.setColor(previewColor);
@@ -386,7 +400,7 @@ final class KeyboardView extends View {
             deleteRepeated = false;
             swipeWords = 0;
             main.postDelayed(repeat, REPEAT_START_MS);
-        } else if (k.alts != null || k.code == KeyLayout.GLOBE) {
+        } else if (k.alts != null || k.code == KeyLayout.SPACE) {
             main.postDelayed(longPress, LONG_MS);
         }
         invalidate();
@@ -418,7 +432,10 @@ final class KeyboardView extends View {
         }
         if (pressed.code == KeyLayout.SPACE) {
             float step = 12 * dp;
-            if (!spaceDragged && Math.abs(x - downX) > 3 * step) spaceDragged = true;
+            if (!spaceDragged && Math.abs(x - downX) > 3 * step) {
+                spaceDragged = true;
+                main.removeCallbacks(longPress); // a quick swipe moves the cursor; hold first to pick the language
+            }
             if (spaceDragged) {
                 while (x - spaceDragX > step) { listener.onCursor(1); spaceDragX += step; tick(); }
                 while (spaceDragX - x > step) { listener.onCursor(-1); spaceDragX -= step; tick(); }
@@ -457,7 +474,8 @@ final class KeyboardView extends View {
         }
         if (k != null && commit) {
             if (longShown) {
-                if (popup != null) type(popup[popupSel], k);
+                if (popup != null && k.code == KeyLayout.SPACE) listener.onLanguage(popupSel);
+                else if (popup != null) type(popup[popupSel], k);
             } else switch (k.code) {
                 case KeyLayout.CHAR: type(k.isLetter() ? KeyLayout.shifted(k.out, shift != SHIFT_OFF) : k.out, k); break;
                 case KeyLayout.DELETE: if (!deleteSwiping && !deleteRepeated) listener.onDelete(); break;
@@ -467,7 +485,6 @@ final class KeyboardView extends View {
                 case KeyLayout.SYMBOLS: setPage(KeyLayout.PAGE_SYMBOLS); break;
                 case KeyLayout.LETTERS: setPage(KeyLayout.PAGE_LETTERS); break;
                 case KeyLayout.MORE: setPage(KeyLayout.PAGE_MORE); break;
-                case KeyLayout.GLOBE: listener.onGlobe(false); break;
                 default:
             }
         }

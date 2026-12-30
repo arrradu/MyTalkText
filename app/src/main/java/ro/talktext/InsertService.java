@@ -56,6 +56,7 @@ public class InsertService extends AccessibilityService implements Session.Liste
     };
 
     @Override protected void onServiceConnected() {
+        LocalAsr.warmUp(this, LocalEngine.lastLanguage(this)); // the bubble dictates on the phone
         if (shown) {
             try { wm.removeView(bubble); } catch (RuntimeException ignored) { }
             shown = false;
@@ -157,11 +158,6 @@ public class InsertService extends AccessibilityService implements Session.Liste
     private void begin() {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             toast("Permite microfonul în TalkText.");
-            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            return;
-        }
-        if (!Vault.has(this, Vault.OPENAI)) {
-            toast("Introdu cheia OpenAI în TalkText.");
             startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             return;
         }

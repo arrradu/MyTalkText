@@ -7,3 +7,4 @@ local-build/
 test-out/
 *.apk
 *.idsig
+models-cache/

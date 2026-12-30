@@ -20,11 +20,15 @@ import java.util.concurrent.Executors;
  */
 final class Session {
     enum Phase { RECORDING, PROCESSING, DONE, FAILED, CANCELLED }
+    /** LOCAL: on the phone, live text, Romanian or Russian. CLOUD: OpenAI. ENGLISH: OpenAI, then Claude writes it in English. */
+    enum Mode { LOCAL, CLOUD, ENGLISH }
 
     interface Listener {
         void onPhase(Session s, Phase phase, String message);
         void onLevel(float level);
         void onResult(Session s, String text, String warning);
+        /** The text so far, while you speak (local dictation only). */
+        default void onLive(Session s, String text) {}
     }
 
     private static final int MIN_SPEECH_MS = 150;
@@ -43,22 +47,41 @@ final class Session {
     volatile boolean learn = true;    // false for incognito fields: nothing from this dictation is learned
     private String translateTo;       // "Engleză, ..." / "Rusă, ...": write the result in this language; worker thread only
     private volatile String failure;
+    final Mode mode;
+    private final LocalEngine engine; // LOCAL only
     private int pieces;               // recorder thread only
     private volatile long spokenMs;
     boolean trampolineTried;
 
-    private Session(Context c, File dir, Listener listener) {
+    private Session(Context c, File dir, Listener listener, Mode mode) {
         this.app = c.getApplicationContext();
         this.dir = dir;
         this.listener = listener;
+        this.mode = mode;
+        if (mode == Mode.ENGLISH) translateTo = "en";
+        engine = mode == Mode.LOCAL
+                ? new LocalEngine(app, LocalEngine.lastLanguage(app), Prefs.dictionary(app),
+                        text -> main.post(() -> { if (!cancelled && (phase == Phase.RECORDING || phase == Phase.PROCESSING)) listener.onLive(this, text); }))
+                : null;
     }
 
-    static synchronized Session start(Context c, Listener listener) {
+    /** The bubble: dictation on the phone. */
+    static Session start(Context c, Listener listener) { return start(c, listener, Mode.LOCAL); }
+
+    static synchronized Session start(Context c, Listener listener, Mode mode) {
         if (active != null && (active.phase == Phase.RECORDING || active.phase == Phase.PROCESSING)) return null;
         File dir = new File(c.getFilesDir(), "rec/" + System.currentTimeMillis());
         dir.mkdirs();
-        active = new Session(c, dir, listener);
+        active = new Session(c, dir, listener, mode);
         return active;
+    }
+
+    /** Local dictation that works (models loaded); otherwise the pieces go to OpenAI as before. */
+    private boolean onPhone() { return engine != null && engine.ok(); }
+
+    /** Recorder thread: every bit of audio, for the live recognition on the phone. */
+    void audio(short[] samples, int n) {
+        if (engine != null && !cancelled) engine.feed(samples, n);
     }
 
     static synchronized Session active() { return active; }
@@ -69,6 +92,10 @@ final class Session {
 
     void piece(byte[] wav, int speechMs) {
         if (cancelled || saveFailed) return;
+        if (onPhone()) { // recognized live on the phone: nothing to upload
+            spokenMs += (wav.length - 44) / 32;
+            return;
+        }
         int index = pieces++;
         spokenMs += (wav.length - 44) / 32; // 16 kHz × 2 bytes = 32 bytes per ms
         File f = new File(dir, String.format(Locale.ROOT, "%03d_%d.wav", index, speechMs));
@@ -104,6 +131,7 @@ final class Session {
 
     void cancel() {
         cancelled = true;
+        if (engine != null) engine.cancel();
         worker.execute(this::cleanup);
         set(Phase.CANCELLED, "Anulat");
     }
@@ -134,7 +162,7 @@ final class Session {
         Rules.Parsed p = Rules.parse(r.text, Prefs.language(app));
         if (!p.prefixed() && r.text.trim().split("\\s+").length < 2) return r.text; // a cough or "ăă": let the next piece decide
         language = p.language();
-        translateTo = p.target();
+        if (mode != Mode.ENGLISH) translateTo = p.target(); // the EN button always writes English
         if (language.equals(r.language)) return p.text();
         Transcriber.Result again = Transcriber.run(app, f, List.of(language), null);
         return Rules.parse(again.text, language).text();
@@ -147,7 +175,15 @@ final class Session {
 
     private void finish() {
         if (cancelled) return;
-        if (failure != null) {
+        if (onPhone()) {
+            String heard = engine.finish();
+            if (cancelled) return;
+            language = engine.language();
+            Rules.Parsed p = Rules.parse(heard, language); // "Engleză, …" / "Rusă, …": translate the rest
+            translateTo = p.target();
+            texts.clear();
+            texts.add(p.prefixed() ? p.text() : heard);
+        } else if (failure != null) {
             String old = Prefs.get(app).getString("pending", null);
             if (old != null && !old.equals(dir.getAbsolutePath())) delete(new File(old));
             Prefs.get(app).edit().putString("pending", dir.getAbsolutePath()).putString("pending_error", failure).apply();
@@ -212,7 +248,7 @@ final class Session {
         String path = Prefs.get(c).getString("pending", null);
         if (path == null || !new File(path).isDirectory()) return null;
         if (active != null && (active.phase == Phase.RECORDING || active.phase == Phase.PROCESSING)) return null;
-        Session s = new Session(c, new File(path), listener);
+        Session s = new Session(c, new File(path), listener, Mode.CLOUD);
         File[] files = s.dir.listFiles((d, n) -> n.matches("\\d{3}_\\d+\\.wav"));
         if (files == null || files.length == 0) return null;
         Arrays.sort(files);

@@ -37,7 +37,10 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
     private final Handler main = new Handler(Looper.getMainLooper());
     private KeyboardView keys;
     private LinearLayout toolbar, translateBar;
-    private Bubble mic;              // the bubble, small, in the toolbar: same states and gestures
+    private Bubble mic;              // the button of the dictation going on (or the last one): micLocal or micEn
+    private Bubble micLocal;         // 🎤 dictation on the phone, live, Romanian or Russian
+    private Bubble micEn;            // EN: OpenAI, then Claude writes it in English
+    private boolean sessionEn;       // the dictation going on was started with EN
     private ImageView translateIcon;
     private TextView status, trSrc, trDst, trText, trStatus;
 
@@ -55,6 +58,8 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
     // Compose apps and web pages give every field the same id; a counter of new inputs tells them apart.
     private int inputGeneration, sessionGeneration;
     private String lastInserted;
+    private String liveBefore, liveAfter; // the text around the cursor when the dictation started
+    private boolean liveShown;            // the live text is in the field as composing text
     private final Runnable undoGone = () -> {
         lastInserted = null;
         if (mic != null && mic.mode() == Bubble.Mode.UNDO) mic.setMode(Bubble.Mode.IDLE);
@@ -119,6 +124,7 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
             updateMiddle();
         };
         cm.addPrimaryClipChangedListener(clipListener); // Android lets only the active keyboard hear this
+        LocalAsr.warmUp(this, LocalEngine.lastLanguage(this)); // dictation on the phone: models ready before the first tap
         worker.execute(() -> {
             lexRo = Words.ro(this);
             lexEn = Words.en(this);
@@ -131,6 +137,9 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
     @Override public View onCreateInputView() {
         Ui.init(this);
         keys = new KeyboardView(this, this);
+        kbLang = Prefs.get(this).getString("kb_lang", "ro");
+        keys.setCyrillic("ru".equals(kbLang));
+        keys.setLanguages(LANG_LABELS, java.util.Arrays.asList(LANGS).indexOf(kbLang));
         int bg = keys.background(), ink = keys.ink(), muted = keys.muted();
 
         LinearLayout root = Ui.column(this);
@@ -200,13 +209,20 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         clipChip.setVisibility(View.GONE);
         middle.addView(clipChip, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         toolbar.addView(middle, new LinearLayout.LayoutParams(0, WRAP, 1));
-        mic = new Bubble(this, 50, true);
-        mic.setIdleColors(keys.specialColor(), keys.ink()); // round, key-coloured, like Gboard's microphone
-        mic.setOnClickListener(v -> micTap());
-        mic.setOnLongClickListener(v -> micLongPress());
+        micLocal = new Bubble(this, 50, true);
+        micLocal.setIdleColors(keys.specialColor(), keys.ink()); // round, key-coloured, like Gboard's microphone
+        micLocal.setOnClickListener(v -> micTap(micLocal));
+        micLocal.setOnLongClickListener(v -> micLongPress(micLocal));
+        micEn = new Bubble(this, 50, true);
+        micEn.setIdleColors(keys.specialColor(), keys.ink());
+        micEn.setIdleText("EN");
+        micEn.setOnClickListener(v -> micTap(micEn));
+        micEn.setOnLongClickListener(v -> micLongPress(micEn));
+        mic = sessionEn ? micEn : micLocal;
         clipIcon = icon(R.drawable.ic_clipboard, ink, v -> { if (panel.getVisibility() == View.VISIBLE) closePanel(); else showClipboard(); });
         toolbar.addView(clipIcon, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        toolbar.addView(mic);
+        toolbar.addView(micEn);
+        toolbar.addView(micLocal);
         root.addView(toolbar, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // Translate bar: languages, the text you type, the state of the translation.
@@ -396,8 +412,7 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
     @Override public void onCurrentInputMethodSubtypeChanged(android.view.inputmethod.InputMethodSubtype subtype) {
         super.onCurrentInputMethodSubtypeChanged(subtype);
         if (keys == null || translating) return;
-        keys.setCyrillic(subtype != null && subtype.getLanguageTag().startsWith("ru"));
-        updateSpaceLabel();
+        setKbLang(subtype != null && subtype.getLanguageTag().startsWith("ru") ? "ru" : "ro");
     }
 
     private static boolean password(EditorInfo info) {
@@ -433,7 +448,7 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
 
     private void updateSpaceLabel() {
         String a = src.toUpperCase(java.util.Locale.ROOT), b = dst.toUpperCase(java.util.Locale.ROOT);
-        keys.setSpaceLabel(translating ? a + " → " + b : keys.cyrillic() ? "RU • RO" : "RO • RU");
+        keys.setSpaceLabel(translating ? a + " → " + b : keys.cyrillic() ? "RU" : "en".equals(kbLang) ? "EN" : "RO");
     }
 
     // ---- keys ----
@@ -620,14 +635,28 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         if (!translating) sendDownUpKeyEvents(step > 0 ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT);
     }
 
-    @Override public void onGlobe(boolean longPress) {
-        if (longPress) {
-            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker(); // e.g. back to Gboard
+    /** Hold the space bar: RO, EN, RU, or ⌨ for another keyboard (e.g. back to Gboard). */
+    private static final String[] LANGS = {"ro", "en", "ru"};
+    private static final String[] LANG_LABELS = {"RO", "EN", "RU", "⌨"};
+    private String kbLang = "ro"; // what you type in: Romanian (with English mixed in), English, Russian
+
+    @Override public void onLanguage(int index) {
+        if (index >= LANGS.length) {
+            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker();
             return;
         }
-        keys.setCyrillic(!keys.cyrillic());
-        updateSpaceLabel();
+        setKbLang(LANGS[index]);
         if (!translating) updateShift();
+    }
+
+    private void setKbLang(String lang) {
+        kbLang = lang;
+        Prefs.get(this).edit().putString("kb_lang", lang).apply();
+        if (keys == null) return;
+        keys.setCyrillic("ru".equals(lang));
+        keys.setLanguages(LANG_LABELS, java.util.Arrays.asList(LANGS).indexOf(lang));
+        updateSpaceLabel();
+        refreshSuggestions();
     }
 
     @Override public void onShiftChanged() { }
@@ -742,6 +771,7 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
             }
             return new Lexicon[]{lexRu, null};
         }
+        if ("en".equals(kbLang) && lexEn != null) return new Lexicon[]{lexEn, lexRo}; // English chosen on the space bar
         Lexicon primary = Corrector.pick(recent, lexRo, lexEn);
         return new Lexicon[]{primary, primary == lexRo ? lexEn : lexRo};
     }
@@ -1293,7 +1323,7 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         exitWhenReady = false;
         buffer.setLength(0);
         if (keys != null) {
-            keys.setCyrillic(layoutWasCyrillic);
+            keys.setCyrillic("ru".equals(kbLang));
             translateBar.setVisibility(View.GONE);
             markTranslate(false);
             updateSpaceLabel();
@@ -1422,17 +1452,30 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         return info == null ? "" : info.packageName + "/" + info.fieldId + "/" + info.fieldName;
     }
 
+    private static boolean busy(Bubble b) {
+        Bubble.Mode m = b.mode();
+        return m == Bubble.Mode.STARTING || m == Bubble.Mode.RECORDING || m == Bubble.Mode.PROCESSING;
+    }
+
     /** Same gestures as the bubble: tap = start / stop / undo, long press while listening = cancel. */
-    private void micTap() {
+    private void micTap(Bubble which) {
+        if (which != mic) {
+            if (busy(mic)) { setStatus("O dictare e în curs: atinge butonul ei ca s-o termini"); return; }
+            main.removeCallbacks(undoGone);
+            undoGone.run(); // the other button's ↶ ends here
+            mic.setMode(Bubble.Mode.IDLE);
+            mic = which;
+        }
         switch (mic.mode()) {
             case STARTING: case RECORDING: stopDictation(); return;
             case PROCESSING: setStatus("Scriu textul… ține apăsat ca să anulezi"); return;
             case UNDO: undoDictation(); return;
-            default: startDictation();
+            default: startDictation(which == micEn ? Session.Mode.ENGLISH : Session.Mode.LOCAL);
         }
     }
 
-    private boolean micLongPress() {
+    private boolean micLongPress(Bubble which) {
+        if (which != mic) return false;
         Bubble.Mode m = mic.mode();
         if (m == Bubble.Mode.STARTING || m == Bubble.Mode.RECORDING || m == Bubble.Mode.PROCESSING) {
             cancelDictation();
@@ -1441,21 +1484,27 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         return false;
     }
 
-    private void startDictation() {
+    private void startDictation(Session.Mode mode) {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             toast("Permite microfonul în TalkText.");
             startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             return;
         }
-        if (!Vault.has(this, Vault.OPENAI)) {
-            toast("Introdu cheia OpenAI în TalkText → Setări.");
+        if (mode != Session.Mode.LOCAL && !Vault.has(this, Vault.OPENAI)) {
+            toast("Pentru EN trebuie cheia OpenAI: TalkText → Setări.");
             startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             return;
         }
         if (password(getCurrentInputEditorInfo())) { toast("Nu dictez în câmpuri de parolă."); return; }
-        Session s = Session.start(this, this);
+        Session s = Session.start(this, this, mode);
         if (s == null) { toast("O dictare este deja în curs."); return; }
         session = s;
+        sessionEn = mode == Session.Mode.ENGLISH;
+        InputConnection here = getCurrentInputConnection();
+        CharSequence b = here == null ? null : here.getTextBeforeCursor(1, 0), a = here == null ? null : here.getTextAfterCursor(1, 0);
+        liveBefore = b == null ? "" : b.toString();
+        liveAfter = a == null ? "" : a.toString();
+        liveShown = false;
         s.learn = learningAllowed(getCurrentInputEditorInfo());
         field = fieldKey(getCurrentInputEditorInfo());
         sessionGeneration = inputGeneration;
@@ -1463,7 +1512,8 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         main.removeCallbacks(errorGone);
         lastInserted = null;
         mic.setMode(Bubble.Mode.STARTING);
-        setStatus(translating ? "Vorbește în " + label(src).toLowerCase() + " · traduc în " + label(dst) : "Pornesc microfonul…");
+        setStatus(translating ? "Vorbește în " + label(src).toLowerCase() + " · traduc în " + label(dst)
+                : sessionEn ? "Vorbește în română sau rusă · scriu în engleză" : "Pornesc microfonul…");
         if (!RecorderService.send(this, RecorderService.START)) s.micFailed("Microfonul nu a pornit. Încearcă din nou.");
     }
 
@@ -1484,8 +1534,28 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         if (mic.mode() == Bubble.Mode.STARTING || mic.mode() == Bubble.Mode.RECORDING) mic.setLevel(level);
     }
 
+    /** Local dictation: the words appear in the field while you speak (as composing text, replaced at the end). */
+    @Override public void onLive(Session s, String text) {
+        if (s != session || translating || text == null) return;
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || !isInputViewShown() || !field.equals(fieldKey(getCurrentInputEditorInfo())) || sessionGeneration != inputGeneration) return;
+        ic.setComposingText(text.isEmpty() ? "" : Spacing.fit(liveBefore, text, ""), 1);
+        liveShown = !text.isEmpty();
+    }
+
+    /** Takes the live text back out of the field (cancel, error). */
+    private void dropLive() {
+        if (!liveShown) return;
+        liveShown = false;
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        ic.setComposingText("", 1);
+        ic.finishComposingText();
+    }
+
     @Override public void onPhase(Session s, Session.Phase phase, String message) {
         if (s != session || mic == null) return;
+        if (phase == Session.Phase.FAILED || phase == Session.Phase.CANCELLED) dropLive();
         switch (phase) {
             case PROCESSING:
                 mic.setMode(Bubble.Mode.PROCESSING);
@@ -1513,18 +1583,26 @@ public class KeyboardService extends InputMethodService implements KeyboardView.
         if (warning != null) toast(warning); // only a failed "Engleză, …" translation reaches here
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || !isInputViewShown() || !field.equals(fieldKey(getCurrentInputEditorInfo())) || sessionGeneration != inputGeneration) {
+            liveShown = false;
             ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("TalkText", text));
             toast("Câmpul s-a schimbat. Textul e copiat și apare în TalkText → Recente.");
             return;
         }
         if (translating) { // dictate in your language, get it translated
+            dropLive();
             if (buffer.length() > 0 && !Character.isWhitespace(buffer.charAt(buffer.length() - 1))) buffer.append(' ');
             buffer.append(text);
             translateChanged();
             return;
         }
-        CharSequence before = ic.getTextBeforeCursor(1, 0), after = ic.getTextAfterCursor(1, 0);
-        String piece = Spacing.fit(before == null ? "" : before.toString(), text, after == null ? "" : after.toString());
+        String piece;
+        if (liveShown) { // replaces the live text, which sits where the cursor was
+            piece = Spacing.fit(liveBefore, text, liveAfter);
+            liveShown = false;
+        } else {
+            CharSequence before = ic.getTextBeforeCursor(1, 0), after = ic.getTextAfterCursor(1, 0);
+            piece = Spacing.fit(before == null ? "" : before.toString(), text, after == null ? "" : after.toString());
+        }
         ic.commitText(piece, 1);
         lastInserted = piece;
         mic.setMode(Bubble.Mode.UNDO);

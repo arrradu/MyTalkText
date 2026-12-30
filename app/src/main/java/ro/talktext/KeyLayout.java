@@ -106,13 +106,17 @@ public final class KeyLayout {
         return r;
     }
 
+    /**
+     * No globe key (0.21): the language is chosen by holding the space bar. The comma and the full stop are wider
+     * and sit right next to the space, which is centred: a thumb aiming at the comma no longer lands on 🌐 or ?123.
+     */
     private static List<Key> bottom(String switchLabel, int switchCode, float space) {
+        float side = 1.5f + (space - 4) / 2; // the Russian rows are one unit wider than the Latin ones
         List<Key> row = new ArrayList<>();
         row.add(special(switchLabel, switchCode, 1.5f));
-        row.add(new Key(",", ",", CHAR, 1, null, new String[]{",", "'", "\"", "@"}));
-        row.add(special("🌐", GLOBE, 1));
-        row.add(special("", SPACE, space));
-        row.add(new Key(".", ".", CHAR, 1, null, DOT_ALTS));
+        row.add(new Key(",", ",", CHAR, side, null, new String[]{",", "'", "\"", "@"}));
+        row.add(special("", SPACE, 4));
+        row.add(new Key(".", ".", CHAR, side, null, DOT_ALTS));
         row.add(special("↵", ENTER, 1.5f));
         return row;
     }

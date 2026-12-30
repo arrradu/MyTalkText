@@ -36,6 +36,7 @@ final class Bubble extends View {
     private final float dp;        // one "dp" of the 64 dp floating bubble, scaled to this button's size
     private final boolean compact; // keyboard microphone: round, no timer or caption, no shadow
     private final Drawable micGlyph;
+    private String idleText;       // keyboard: a word instead of the microphone at rest ("EN")
 
     Bubble(Context c) { this(c, 64, false); }
 
@@ -66,6 +67,12 @@ final class Bubble extends View {
         idleFg = fg;
         fromBg = background(mode);
         fromFg = foreground(mode);
+        invalidate();
+    }
+
+    /** Shows a short word instead of the microphone when idle (the keyboard's EN button). */
+    void setIdleText(String t) {
+        idleText = t;
         invalidate();
     }
 
@@ -200,7 +207,10 @@ final class Bubble extends View {
                 c.drawText("!", cx, cy + 8 * dp, label);
                 break;
             default:
-                if (compact) { // Gboard-like microphone at rest
+                if (compact && idleText != null) {
+                    label.setTextSize(15 * dp);
+                    c.drawText(idleText, cx, cy - (label.descent() + label.ascent()) / 2, label);
+                } else if (compact) { // Gboard-like microphone at rest
                     int s = (int) (26 * dp);
                     micGlyph.setBounds((int) cx - s / 2, (int) cy - s / 2, (int) cx + s / 2, (int) cy + s / 2);
                     micGlyph.setTint(fg);
